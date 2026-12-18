@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>反向传播梳理：所有参数与梯度公式</title>
+<script>
+MathJax = {
+  tex: { inlineMath: [['$','$']], displayMath: [['$$','$$']] },
+  svg: { fontCache: 'global' }
+};
+</script>
+<script id="MathJax-script" async
+  src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<style>
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         max-width: 1040px; margin: 40px auto; padding: 0 24px 80px;
+         line-height: 1.75; color: #1a1a1a; background: #fafafa; }
+  h1 { border-bottom: 2px solid #333; padding-bottom: 8px; }
+  h2 { margin-top: 44px; border-left: 4px solid #4a90d9; padding-left: 12px; }
+  h3 { margin-top: 28px; color: #2c5aa0; }
+  code { background: #eef1f5; padding: 2px 6px; border-radius: 4px;
+         font-family: "SF Mono", Consolas, monospace; font-size: 0.92em; }
+  pre { background: #1e1e2e; color: #e6e6e6; padding: 14px 18px;
+        border-radius: 8px; overflow-x: auto; font-size: 0.86em; line-height: 1.6; }
+  pre code { background: transparent; color: inherit; }
+  table { border-collapse: collapse; margin: 16px 0; width: 100%; background: #fff; }
+  th, td { border: 1px solid #ccc; padding: 7px 10px; text-align: left; }
+  th { background: #e8eef7; }
+  .note { background: #fff8e1; border-left: 4px solid #f5a623;
+          padding: 12px 16px; margin: 16px 0; border-radius: 4px; }
+  .key  { background: #e8f5e9; border-left: 4px solid #4caf50;
+          padding: 12px 16px; margin: 16px 0; border-radius: 4px; }
+  .warn { background: #fdecea; border-left: 4px solid #e74c3c;
+          padding: 12px 16px; margin: 16px 0; border-radius: 4px; }
+  .box  { background: #e3f2fd; border-left: 4px solid #1976d2;
+          padding: 12px 16px; margin: 16px 0; border-radius: 4px; }
+  .center { text-align: center; }
+</style>
+</head>
+<body>
+
+<h1>反向传播梳理：所有可训练参数与梯度公式</h1>
+
+<div class="note">
+<b>约定</b>：下面用"作用矩阵"写法，让公式干净。
+PyTorch 的 <code>nn.Linear.weight</code> 存的是 <code>[out, in]</code>，
+前向是 <code>y = x @ W^T</code>。所以在代码里
+<code>W_Q = self.q_proj.weight</code>（形状 <code>[d, d]</code>），
+前向是 <code>Q = X @ W_Q^T</code>。
+下文数学上统一写成 <code>Q = X W_Q^T</code>，<b>W_Q 形状 [d, d]</b>，
+和 PyTorch 存的完全一致。
+</div>
+
+<h2>0. 模型结构（SingleHeadLM）</h2>
+
+<pre><code>class SingleHeadLM:
+    embed    = nn.Embedding(vocab_size, d_model)      # [V, d]
+    attn     = SingleHeadAttention(d_model)
+                 └─ q_proj = nn.Linear(d, d, bias=False)   # W_Q: [d, d]
+                 └─ k_proj = nn.Linear(d, d, bias=False)   # W_K: [d, d]
+                 └─ v_proj = nn.Linear(d, d, bias=False)   # W_V: [d, d]
+                 └─ o_proj = nn.Linear(d, d, bias=False)   # W_O: [d, d]
+    lm_head  = nn.Linear(d_model, vocab_size)         # W_LM: [V, d], b: [V]
+
+前向：
+  ① X    = embed[input_ids]        # [B, L] → [B, L, d]
+  ② Q    = X @ W_Q^T               # [B, L, d]
+  ③ K    = X @ W_K^T               # [B, L, d]
+  ④ V    = X @ W_V^T               # [B, L, d]
+  ⑤ S    = Q @ K^T / √d            # [B, L, L]
+  ⑥ S'   = S + M（causal mask）    # [B, L, L]
+  ⑦ A    = softmax(S', dim=-1)     # [B, L, L]
+  ⑧ C    = A @ V                   # [B, L, d]
+  ⑨ O    = C @ W_O^T               # [B, L, d]
+  ⑩ Z    = O @ W_LM^T + b          # [B, L, V]
+  ⑪ loss = cross_entropy(Z[:, -1, :], targets)   # 只取最后一个位置</code></pre>
+
+<div class="warn">
+<b>关键</b>：loss 只在<b>最后一个位置</b>（$i = L-1$）计算。
+这意味着反向传播时：
+<ul>
+<li><b>只有最后一个位置的 Q</b> 收到梯度（$Q_{last}$）</li>
+<li><b>所有位置的 K</b> 都收到梯度（$K_j$，$j=0..L-1$）</li>
+<li><b>所有位置的 V</b> 都收到梯度（$V_j$，$j=0..L-1$）</li>
+<li><b>只有最后一个位置的 O</b> 收到梯度（$O_{last}$）</li>
+<li><b>只有最后一个位置的 Z</b> 收到梯度（$Z_{last}$）</li>
+</ul>
+</div>
+
+<h2>1. 所有可训练参数一览</h2>
+
+<table>
+<tr><th>参数</th><th>形状</th><th>数量</th><th>作用</th></tr>
+<tr><td><code>embed.weight</code> $W_{\text{embed}}$</td><td>$[V, d]$</td><td>$V d$</td><td>token id → 向量</td></tr>
+<tr><td><code>q_proj.weight</code> $W_Q$</td><td>$[d, d]$</td><td>$d^2$</td><td>投影出 Q</td></tr>
+<tr><td><code>k_proj.weight</code> $W_K$</td><td>$[d, d]$</td><td>$d^2$</td><td>投影出 K</td></tr>
+<tr><td><code>v_proj.weight</code> $W_V$</td><td>$[d, d]$</td><td>$d^2$</td><td>投影出 V</td></tr>
+<tr><td><code>o_proj.weight</code> $W_O$</td><td>$[d, d]$</td><td>$d^2$</td><td>注意力输出投影</td></tr>
+<tr><td><code>lm_head.weight</code> $W_{LM}$</td><td>$[V, d]$</td><td>$V d$</td><td>向量 → 词表分数</td></tr>
+<tr><td><code>lm_head.bias</code> $b$</td><td>$[V]$</td><td>$V$</td><td>分类偏置</td></tr>
+</table>
+
+<p>总参数量：$2Vd + 4d^2 + V$。以 $V=24, d=32$ 为例：
+$2 \cdot 24 \cdot 32 + 4 \cdot 32^2 + 24 = 1536 + 4096 + 24 = 5656$。</p>
+
+<h2>2. 反向传播的总体数据流</h2>
+
+<pre><code>loss
+  │
+  ▼ g_Z    [V]                     ← 只在最后一个位置
+Z = O @ W_LM^T + b
+  ├─► ∂L/∂W_LM   [V, d]  ← 更新 lm_head.weight
+  ├─► ∂L/∂b      [V]     ← 更新 lm_head.bias
+  └─► g_O        [d]
+        │
+        ▼
+O = C @ W_O^T
+  ├─► ∂L/∂W_O    [d, d]  ← 更新 o_proj.weight
+  └─► g_C        [d]
+        │
+        ▼
+C_last = Σ_j A_{last,j} V_j
+  ├─► g_{A,j} = g_C · V_j         → 传给 softmax
+  └─► g_{V,j} = A_{last,j} * g_C  → 传给 V_j
+        │
+        ▼
+A_last = softmax(S_last)
+  └─► g_{S,j} = A_{last,j} (g_{A,j} - Σ_k A_{last,k} g_{A,k})
+        │
+        ▼
+S_{last,j} = Q_last · K_j / √d
+  ├─► g_{Q,last} = (1/√d) Σ_j g_{S,j} K_j
+  └─► g_{K,j}    = (1/√d) g_{S,j} Q_last
+        │
+        ▼
+Q_last = x_last @ W_Q^T,  K_j = x_j @ W_K^T,  V_j = x_j @ W_V^T
+  ├─► ∂L/∂W_Q   = g_{Q,last} @ x_last^T   [d, d]
+  ├─► ∂L/∂W_K   = Σ_j g_{K,j} @ x_j^T     [d, d]
+  ├─► ∂L/∂W_V   = Σ_j g_{V,j} @ x_j^T     [d, d]
+  └─► g_{x,last} = g_{Q,last} @ W_Q       [d]
+      g_{x,j}^{(K)} = g_{K,j} @ W_K       [d]   (所有 j)
+      g_{x,j}^{(V)} = g_{V,j} @ W_V       [d]   (所有 j)
+        │
+        ▼
+x_j = W_embed[id_j]
+  └─► ∂L/∂W_embed[id_j] += g_{x,j}        (散射累加)</code></pre>
+
+<h2>3. 逐参数梯度公式</h2>
+
+<h3>3.1 lm_head（$W_{LM} \in \mathbb{R}^{V \times d}$，$b \in \mathbb{R}^V$）</h3>
+
+<p>前向：$Z_{last} = O_{last} W_{LM}^\top + b \in \mathbb{R}^V$。</p>
+
+<p>loss = 交叉熵（只在最后一个位置）：</p>
+
+$$
+L = -\log \frac{\exp(Z_{last, y})}{\sum_{v=1}^{V} \exp(Z_{last, v})}
+$$
+
+$$
+g_Z \triangleq \frac{\partial L}{\partial Z_{last}} = P - Y \in \mathbb{R}^V
+\qquad
+P = \text{softmax}(Z_{last}), \; Y = \text{one\_hot}(y)
+$$
+
+<div class="box">
+<b>梯度</b>：
+
+$$
+\frac{\partial L}{\partial W_{LM}} = g_Z \, O_{last}^\top \in \mathbb{R}^{V \times d}
+$$
+
+$$
+\frac{\partial L}{\partial b} = g_Z \in \mathbb{R}^V
+$$
+
+$$
+g_O \triangleq \frac{\partial L}{\partial O_{last}} = g_Z \, W_{LM} \in \mathbb{R}^d
+$$
+</div>
+
+<h3>3.2 o_proj（$W_O \in \mathbb{R}^{d \times d}$）</h3>
+
+<p>前向：$O_{last} = C_{last} W_O^\top$。</p>
+
+<div class="box">
+<b>梯度</b>：
+
+$$
+\frac{\partial L}{\partial W_O} = g_O \, C_{last}^\top \in \mathbb{R}^{d \times d}
+$$
+
+$$
+g_C \triangleq \frac{\partial L}{\partial C_{last}} = g_O \, W_O \in \mathbb{R}^d
+$$
+</div>
+
+<h3>3.3 context 加权和（$C_{last} = \sum_j A_{last, j} V_j$）</h3>
+
+<p>这是一个"加权求和"，$A_{last, j} \in \mathbb{R}$ 是标量权重，$V_j \in \mathbb{R}^d$ 是向量。</p>
+
+<div class="box">
+<b>梯度</b>（对每个 $j = 0..L-1$）：
+
+$$
+g_{A, j} \triangleq \frac{\partial L}{\partial A_{last, j}} = g_C \cdot V_j \in \mathbb{R}
+$$
+
+$$
+g_{V, j} \triangleq \frac{\partial L}{\partial V_j} = A_{last, j} \, g_C \in \mathbb{R}^d
+$$
+</div>
+
+<div class="note">
+<b>注意</b>：$g_{A, j}$ 是标量（点积），$g_{V, j}$ 是 $d$ 维向量（标量乘向量）。
+所有 $V_j$（$j = 0..L-1$）都收到梯度，因为 $C_{last}$ 依赖所有 $V_j$。
+</div>
+
+<h3>3.4 softmax（$A_{last} = \text{softmax}(S_{last})$）</h3>
+
+<p>逐行 softmax，固定最后一个位置 $i = last$，对 $j = 0..L-1$ 归一化。</p>
+
+<div class="box">
+<b>softmax 的 Jacobian</b>：设 $A_j = \text{softmax}(S)_j$，则
+
+$$
+\frac{\partial A_j}{\partial S_k} = A_j (\delta_{jk} - A_k)
+$$
+
+因此，对任意上游梯度 $g_{A, k} = \frac{\partial L}{\partial A_k}$：
+
+$$
+g_{S, j} \triangleq \frac{\partial L}{\partial S_{last, j}}
+= \sum_k g_{A, k} \frac{\partial A_k}{\partial S_j}
+= A_{last, j} \left( g_{A, j} - \sum_{k} A_{last, k} \, g_{A, k} \right)
+$$
+</div>
+
+<div class="note">
+括号里第二项 $\sum_k A_{last, k} g_{A, k}$ 是一个<b>标量</b>（所有 $j$ 共用），
+可以理解为"上游梯度的加权平均"。这是 softmax 反传的标准形式。
+</div>
+
+<h3>3.5 scores（$S_{last, j} = Q_{last} \cdot K_j / \sqrt{d}$）</h3>
+
+<p>前向：$S_{last, j} = \frac{1}{\sqrt{d}} \sum_{k=0}^{d-1} Q_{last, k} K_{j, k}$。</p>
+
+<div class="box">
+<b>梯度</b>（对每个 $j = 0..L-1$）：
+
+$$
+g_{Q, last} \triangleq \frac{\partial L}{\partial Q_{last}}
+= \frac{1}{\sqrt{d}} \sum_{j=0}^{L-1} g_{S, j} \, K_j \in \mathbb{R}^d
+$$
+
+$$
+g_{K, j} \triangleq \frac{\partial L}{\partial K_j}
+= \frac{1}{\sqrt{d}} \, g_{S, j} \, Q_{last} \in \mathbb{R}^d
+$$
+</div>
+
+<div class="key">
+<b>只有 $Q_{last}$ 有梯度</b>（因为 loss 只在最后一个位置）。
+<b>所有 $K_j$ 都有梯度</b>（因为 $Q_{last}$ 和所有 $K_j$ 做了点积）。
+$Q_{last}$ 是 $d$ 维向量；每个 $g_{K, j}$ 也是 $d$ 维向量。
+</div>
+
+<h3>3.6 Q/K/V 投影（$Q = X W_Q^\top$，$K = X W_K^\top$，$V = X W_V^\top$）</h3>
+
+<p>$X \in \mathbb{R}^{B \times L \times d}$，$W_Q, W_K, W_V \in \mathbb{R}^{d \times d}$。
+逐位置独立：$Q_i = x_i W_Q^\top$。</p>
+
+<div class="box">
+<b>W_Q 的梯度</b>（只有 $Q_{last}$ 有梯度，所以只有 $x_{last}$ 参与）：
+
+$$
+\frac{\partial L}{\partial W_Q} = g_{Q, last} \, x_{last}^\top \in \mathbb{R}^{d \times d}
+$$
+
+<b>W_K 的梯度</b>（所有 $K_j$ 有梯度）：
+
+$$
+\frac{\partial L}{\partial W_K} = \sum_{j=0}^{L-1} g_{K, j} \, x_j^\top \in \mathbb{R}^{d \times d}
+$$
+
+<b>W_V 的梯度</b>（所有 $V_j$ 有梯度）：
+
+$$
+\frac{\partial L}{\partial W_V} = \sum_{j=0}^{L-1} g_{V, j} \, x_j^\top \in \mathbb{R}^{d \times d}
+$$
+</div>
+
+<div class="box">
+<b>传回 embedding 的梯度</b>（每个位置）：
+
+$$
+g_{x, last} = g_{Q, last} \, W_Q \in \mathbb{R}^d \quad \text{（来自 Q 路径）}
+$$
+
+$$
+g_{x, j}^{(K)} = g_{K, j} \, W_K \in \mathbb{R}^d \quad \text{（来自 K 路径，所有 } j\text{）}
+$$
+
+$$
+g_{x, j}^{(V)} = g_{V, j} \, W_V \in \mathbb{R}^d \quad \text{（来自 V 路径，所有 } j\text{）}
+$$
+</div>
+
+<h3>3.7 embedding（$x_j = W_{\text{embed}}[id_j]$）</h3>
+
+<p>前向是"查表"：$x_j$ 取 $W_{\text{embed}}$ 的第 $id_j$ 行。</p>
+
+<p>每个位置 $j$ 的 $x_j$ 可能收到三个来源的梯度：</p>
+
+$$
+g_{x, j} = g_{x, j}^{(K)} + g_{x, j}^{(V)} + \mathbf{1}[j = last] \, g_{x, last}
+$$
+
+<div class="box">
+<b>散射累加</b>（scatter-add）：
+
+$$
+\frac{\partial L}{\partial W_{\text{embed}}}[id_j] \mathrel{+}= g_{x, j}, \quad \forall j = 0..L-1
+$$
+
+如果某个 token id 在序列里出现多次（比如 $id_j = id_{j'}$），
+它的梯度是**多次出现位置的梯度之和**：
+
+$$
+\frac{\partial L}{\partial W_{\text{embed}}}[v]
+= \sum_{j:\, id_j = v} g_{x, j}
+$$
+</div>
+
+<div class="warn">
+<b>没有被任何位置查到的 id</b>，其 embedding 行的梯度为 0，
+权重不更新。这就是为什么大词表 + 小 batch 时 embedding 梯度是<b>稀疏</b>的。
+</div>
+
+<h2>4. 各参数的梯度形状总表</h2>
+
+<table>
+<tr><th>参数</th><th>形状</th><th>梯度公式</th><th>梯度形状</th></tr>
+<tr>
+  <td>$W_{LM}$</td><td>$[V, d]$</td>
+  <td>$g_Z \, O_{last}^\top$</td><td>$[V, d]$</td>
+</tr>
+<tr>
+  <td>$b$</td><td>$[V]$</td>
+  <td>$g_Z$</td><td>$[V]$</td>
+</tr>
+<tr>
+  <td>$W_O$</td><td>$[d, d]$</td>
+  <td>$g_O \, C_{last}^\top$</td><td>$[d, d]$</td>
+</tr>
+<tr>
+  <td>$W_Q$</td><td>$[d, d]$</td>
+  <td>$g_{Q,last} \, x_{last}^\top$</td><td>$[d, d]$</td>
+</tr>
+<tr>
+  <td>$W_K$</td><td>$[d, d]$</td>
+  <td>$\sum_j g_{K,j} \, x_j^\top$</td><td>$[d, d]$</td>
+</tr>
+<tr>
+  <td>$W_V$</td><td>$[d, d]$</td>
+  <td>$\sum_j g_{V,j} \, x_j^\top$</td><td>$[d, d]$</td>
+</tr>
+<tr>
+  <td>$W_{\text{embed}}$</td><td>$[V, d]$</td>
+  <td>散射累加 $\sum_{j: id_j = v} g_{x,j}$</td><td>$[V, d]$</td>
+</tr>
+</table>
+
+<h2>5. 关键洞察：谁被训练、谁没被训练</h2>
+
+<h3>5.1 最后一个位置 vs 所有位置</h3>
+
+<table>
+<tr><th>位置</th><th>Q 有梯度？</th><th>K 有梯度？</th><th>V 有梯度？</th><th>embedding 有梯度？</th></tr>
+<tr><td>中间位置 $j < L-1$</td><td>❌ 无</td><td>✅ 有</td><td>✅ 有</td><td>✅ 有（经 K/V 路径）</td></tr>
+<tr><td>最后位置 $j = L-1$</td><td>✅ 有</td><td>✅ 有</td><td>✅ 有</td><td>✅ 有（经 Q/K/V 路径）</td></tr>
+</table>
+
+<div class="key">
+<b>因为 loss 只在最后一个位置算</b>，所以：
+<ul>
+<li><b>$Q$ 只有最后一个位置参与训练</b> → $W_Q$ 只从 $x_{last}$ 学</li>
+<li><b>$K$ 和 $V$ 所有位置都参与训练</b> → $W_K, W_V$ 从整条序列学</li>
+<li><b>embedding 的所有位置都收到梯度</b>（中间位置经 K/V 路径，最后位置经 Q/K/V 路径）</li>
+</ul>
+</div>
+
+<h3>5.2 哪些路径贡献梯度</h3>
+
+<pre><code>embedding[id_j]  的梯度来源（按位置）：
+  j = last:  从 Q 路径  + 从 K 路径  + 从 V 路径
+  j < last:  从 K 路径  + 从 V 路径
+  （因为 Q 只来自最后一个位置）
+
+W_K 的梯度：Σ_{j=0}^{L-1}  → 整条序列都参与
+W_V 的梯度：Σ_{j=0}^{L-1}  → 整条序列都参与
+W_Q 的梯度：只来自 x_last  → 只有最后一个位置参与
+W_O 的梯度：只来自 C_last → 只有最后一个位置参与
+W_LM 的梯度：只来自 O_last → 只有最后一个位置参与</code></pre>
+
+<h2>6. 完整数值例子（$d=2$, $L=3$, 单样本）</h2>
+
+<p>设 $B=1, L=3, d=2$，最后一个位置 $j=2$ 是 query。
+反向传播时假设已算得 $g_C = [0.1, -0.2]^\top$，$V_j$ 和 $A_{2,j}$ 已知。</p>
+
+<p>设：</p>
+
+$$
+V_0 = \begin{bmatrix}1\\0\end{bmatrix},\;
+V_1 = \begin{bmatrix}0\\1\end{bmatrix},\;
+V_2 = \begin{bmatrix}1\\1\end{bmatrix}
+\qquad
+A_{2} = [0.2,\; 0.3,\; 0.5]
+$$
+
+<h3>context 的梯度</h3>
+
+$$
+\begin{aligned}
+g_{A,0} &= g_C \cdot V_0 = 0.1 \cdot 1 + (-0.2) \cdot 0 = 0.1 \\
+g_{A,1} &= g_C \cdot V_1 = 0.1 \cdot 0 + (-0.2) \cdot 1 = -0.2 \\
+g_{A,2} &= g_C \cdot V_2 = 0.1 \cdot 1 + (-0.2) \cdot 1 = -0.1
+\end{aligned}
+$$
+
+$$
+\begin{aligned}
+g_{V,0} &= A_{2,0} \, g_C = 0.2 \cdot [0.1, -0.2]^\top = [0.02, -0.04]^\top \\
+g_{V,1} &= A_{2,1} \, g_C = 0.3 \cdot [0.1, -0.2]^\top = [0.03, -0.06]^\top \\
+g_{V,2} &= A_{2,2} \, g_C = 0.5 \cdot [0.1, -0.2]^\top = [0.05, -0.10]^\top
+\end{aligned}
+$$
+
+<h3>softmax 的梯度</h3>
+
+<p>加权平均：</p>
+
+$$
+\sum_k A_{2,k} g_{A,k} = 0.2 \cdot 0.1 + 0.3 \cdot (-0.2) + 0.5 \cdot (-0.1) = 0.02 - 0.06 - 0.05 = -0.09
+$$
+
+$$
+\begin{aligned}
+g_{S,0} &= A_{2,0} (g_{A,0} - (-0.09)) = 0.2 \cdot (0.1 + 0.09) = 0.038 \\
+g_{S,1} &= A_{2,1} (g_{A,1} - (-0.09)) = 0.3 \cdot (-0.2 + 0.09) = -0.033 \\
+g_{S,2} &= A_{2,2} (g_{A,2} - (-0.09)) = 0.5 \cdot (-0.1 + 0.09) = -0.005
+\end{aligned}
+$$
+
+<h3>scores 的梯度</h3>
+
+<p>设 $\sqrt{d} = \sqrt{2}$，$Q_{last} = [1, 1]^\top$，$K_j$ 已知：</p>
+
+$$
+K_0 = \begin{bmatrix}1\\1\end{bmatrix},\;
+K_1 = \begin{bmatrix}2\\0\end{bmatrix},\;
+K_2 = \begin{bmatrix}0\\1\end{bmatrix}
+$$
+
+$$
+\begin{aligned}
+g_{Q,last} &= \frac{1}{\sqrt{2}} (0.038 \cdot [1,1]^\top + (-0.033) \cdot [2,0]^\top + (-0.005) \cdot [0,1]^\top) \\
+           &= \frac{1}{\sqrt{2}} ([0.038, 0.038]^\top + [-0.066, 0]^\top + [0, -0.005]^\top) \\
+           &= \frac{1}{\sqrt{2}} [-0.028, 0.033]^\top
+\end{aligned}
+$$
+
+$$
+g_{K,0} = \frac{1}{\sqrt{2}} \cdot 0.038 \cdot [1,1]^\top = \frac{0.038}{\sqrt{2}} [1,1]^\top
+$$
+
+$$
+g_{K,1} = \frac{1}{\sqrt{2}} \cdot (-0.033) \cdot [1,1]^\top = -\frac{0.033}{\sqrt{2}} [1,1]^\top
+$$
+
+$$
+g_{K,2} = \frac{1}{\sqrt{2}} \cdot (-0.005) \cdot [1,1]^\top = -\frac{0.005}{\sqrt{2}} [1,1]^\top
+$$
+
+<h3>投影的梯度</h3>
+
+<p>设 $x_0 = [1,0]^\top, x_1 = [0,1]^\top, x_2 = [1,1]^\top$：</p>
+
+$$
+\frac{\partial L}{\partial W_Q} = g_{Q,last} \, x_2^\top
+= \frac{1}{\sqrt{2}} [-0.028, 0.033]^\top [1, 1]
+= \frac{1}{\sqrt{2}} \begin{bmatrix} -0.028 & -0.028 \\ 0.033 & 0.033 \end{bmatrix}
+$$
+
+$$
+\frac{\partial L}{\partial W_K} = \sum_{j=0}^{2} g_{K,j} \, x_j^\top
+= \frac{1}{\sqrt{2}} \left( 0.038 [1,1]^\top [1,0] - 0.033 [1,1]^\top [0,1] - 0.005 [1,1]^\top [1,1] \right)
+$$
+
+（以此类推，每项都是 $d \times d$ 矩阵。）
+
+<h2>7. 一句话总结</h2>
+
+<div class="key">
+<b>所有 7 个可训练参数组</b>：$W_{LM}, b, W_O, W_Q, W_K, W_V, W_{\text{embed}}$。<br>
+<b>梯度传播链</b>：
+
+$$
+L \to Z_{last} \to O_{last} \to C_{last}
+\to \{A_{last,j}, V_j\}
+\to S_{last,j}
+\to \{Q_{last}, K_j\}
+\to \{W_Q, W_K, W_V\}
+\to W_{\text{embed}}
+$$
+
+<b>关键不对称</b>：
+<ul>
+<li>$W_Q$ 只从 $Q_{last}$ 学（loss 只在最后一个位置）</li>
+<li>$W_K, W_V$ 从所有 $K_j, V_j$ 学</li>
+<li>$W_O, W_{LM}, b$ 从 $O_{last}, Z_{last}$ 学</li>
+<li>$W_{\text{embed}}$ 的所有位置都收到梯度（中间位置经 K/V 路径，最后位置经 Q/K/V 路径）</li>
+</ul>
+
+<b>softmax 反传</b>：$g_S = A \odot (g_A - \langle A, g_A \rangle \mathbf{1})$，
+其中 $\langle A, g_A \rangle = \sum_k A_k g_{A,k}$ 是标量。<br>
+<b>embedding 反传</b>：散射累加，$\partial L / \partial W_{\text{embed}}[v] = \sum_{j: id_j = v} g_{x,j}$，
+未出现的 id 梯度为 0。
+</div>
+
+</body>
+</html>

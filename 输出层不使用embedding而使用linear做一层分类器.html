@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>输出端不是反查 embedding 表</title>
+<script>
+MathJax = {
+  tex: { inlineMath: [['$','$']], displayMath: [['$$','$$']] },
+  svg: { fontCache: 'global' }
+};
+</script>
+<script id="MathJax-script" async
+  src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<style>
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         max-width: 980px; margin: 40px auto; padding: 0 24px 80px;
+         line-height: 1.75; color: #1a1a1a; background: #fafafa; }
+  h1 { border-bottom: 2px solid #333; padding-bottom: 8px; }
+  h2 { margin-top: 40px; border-left: 4px solid #4a90d9; padding-left: 12px; }
+  h3 { margin-top: 28px; color: #2c5aa0; }
+  code { background: #eef1f5; padding: 2px 6px; border-radius: 4px;
+         font-family: "SF Mono", Consolas, monospace; font-size: 0.92em; }
+  pre { background: #1e1e2e; color: #e6e6e6; padding: 14px 18px;
+        border-radius: 8px; overflow-x: auto; font-size: 0.88em; line-height: 1.6; }
+  pre code { background: transparent; color: inherit; }
+  table { border-collapse: collapse; margin: 16px 0; width: 100%; background: #fff; }
+  th, td { border: 1px solid #ccc; padding: 8px 12px; text-align: left; }
+  th { background: #e8eef7; }
+  .note { background: #fff8e1; border-left: 4px solid #f5a623;
+          padding: 12px 16px; margin: 16px 0; border-radius: 4px; }
+  .key  { background: #e8f5e9; border-left: 4px solid #4caf50;
+          padding: 12px 16px; margin: 16px 0; border-radius: 4px; }
+  .warn { background: #fdecea; border-left: 4px solid #e74c3c;
+          padding: 12px 16px; margin: 16px 0; border-radius: 4px; }
+</style>
+</head>
+<body>
+
+<h1>输出端不是"反查 embedding 表"，而是一个独立学出来的分类器</h1>
+
+<div class="note">
+你的直觉里可能有一个隐含假设：输入是 <code>id → 向量</code>，输出应该是
+<code>向量 → 同一个 id</code>，像字典的正查和反查。
+但 Transformer 的 <code>lm_head</code> <b>不是 embedding 的逆</b>，
+它是另一个独立参数矩阵，学的是"看到某种 context 模式，就给某个 token id 投高分"。
+这两件事不需要对称。
+</div>
+
+<h2>1. 数学上，输出端到底算了什么</h2>
+
+<p><code>lm_head</code> 是一个 <code>nn.Linear(d, V)</code>，权重记作
+$W_{LM} \in \mathbb{R}^{V \times d}$（PyTorch 存的是 <code>[V, d]</code>，前向 $y = x W^\top$）。
+第 $v$ 个 token 的 logit：</p>
+
+$$
+Z_{4,v} = O_4 \cdot W_{LM}[v] + b_v
+$$
+
+<p>其中：</p>
+<ul>
+<li>$O_4 = C_4 W_O \approx 0.962 \, V_3 W_O$</li>
+<li>$W_{LM}[v]$ 是 <code>lm_head.weight</code> 的第 $v$ 行（一个 $d$ 维向量）</li>
+<li>$b_v$ 是第 $v$ 类的偏置</li>
+</ul>
+
+<div class="key">
+<b>关键</b>：$W_{LM}[v]$ <b>不是</b> $w_v$（embedding 表第 $v$ 行）。它们是两个独立的矩阵：
+
+$$
+\underbrace{W_{LM} \in \mathbb{R}^{V \times d}}_{\text{lm\_head 权重，独立学}}
+\qquad
+\underbrace{W_{\text{embed}} \in \mathbb{R}^{V \times d}}_{\text{embedding 表，独立学}}
+$$
+
+你贴的代码里 <code>lm_head = nn.Linear(d_model, vocab_size)</code> <b>默认不共享</b>
+<code>embed.weight</code>，所以 $W_{LM}[v_3]$ 和 $w_{v_3}$ 是两套参数，训练后<b>不要求相等</b>。
+</div>
+
+<p>所以"0.962 V_3 映射到 v_3"<b>不是</b>"拿 $O_4$ 去 embedding 表里找最近邻"。它是：</p>
+
+$$
+\arg\max_v \; \big( O_4 \cdot W_{LM}[v] + b_v \big)
+$$
+
+<p>即"$O_4$ 和 <code>lm_head</code> 的每一行做点积，哪一行点积最大就预测哪个 id"。
+<b>这是一个线性分类器，不是查表反查。</b></p>
+
+<h2>2. 训练怎么让 $v_3$ 那一行"对上"</h2>
+
+<p>训练时，对每个样本：</p>
+
+$$
+\text{loss} = -\log \frac{\exp(Z_{4, v_3})}{\sum_{v} \exp(Z_{4, v})}
+= -Z_{4, v_3} + \log \sum_v \exp(Z_{4, v})
+$$
+
+<p>对 $Z_{4,v}$ 的梯度：</p>
+
+$$
+\frac{\partial \text{loss}}{\partial Z_{4,v}} = p_v - \mathbf{1}[v = v_3]
+$$
+
+<p>其中 $p_v = \text{softmax}(Z_4)_v$。含义：</p>
+<ul>
+<li>对正确类 $v_3$：梯度是 $p_{v_3} - 1 < 0$，<b>推动 $Z_{4,v_3}$ 变大</b></li>
+<li>对错误类 $v \ne v_3$：梯度是 $p_v > 0$，<b>推动 $Z_{4,v}$ 变小</b></li>
+</ul>
+
+<p>而 $Z_{4,v} = O_4 \cdot W_{LM}[v] + b_v$，所以梯度同时推动：</p>
+
+$$
+\begin{aligned}
+\frac{\partial \text{loss}}{\partial W_{LM}[v_3]} &\propto -(1 - p_{v_3}) \, O_4
+&&\text{把 } W_{LM}[v_3] \text{ 往 } O_4 \text{ 方向拉} \\
+\frac{\partial \text{loss}}{\partial W_{LM}[v]} &\propto p_v \, O_4
+&&\text{把 } W_{LM}[v] \text{ 往 } -O_4 \text{ 方向推} \\
+\frac{\partial \text{loss}}{\partial O_4} &\propto \sum_v (p_v - \mathbf{1}[v=v_3]) W_{LM}[v]
+&&\text{把 } O_4 \text{ 往 } W_{LM}[v_3] \text{ 方向拉}
+\end{aligned}
+$$
+
+<div class="key">
+<b>共适应（co-adaptation）</b>：
+
+<ul>
+<li>$W_{LM}[v_3]$ 被拉向 $O_4$ 的方向</li>
+<li>$O_4$ 被拉向 $W_{LM}[v_3]$ 的方向</li>
+<li>$W_{LM}[v]$（$v \ne v_3$）被推离 $O_4$ 的方向</li>
+</ul>
+
+训练收敛后，$O_4$ 和 $W_{LM}[v_3]$ <b>在向量空间里对齐</b>，所以
+$O_4 \cdot W_{LM}[v_3]$ 大，其他 $O_4 \cdot W_{LM}[v]$ 小。
+</div>
+
+<p><b>反过来，$O_4 = 0.962 V_3 W_O$ 里的 $V_3$ 也在被拉</b>：</p>
+
+$$
+\frac{\partial \text{loss}}{\partial V_3} \propto A_{4,3} \cdot W_O^\top \cdot \frac{\partial \text{loss}}{\partial O_4}
+$$
+
+<p>$V_3$ 会被调整，使 $V_3 W_O$ 更接近"能让 $v_3$ logit 大"的方向。
+而 $V_3 = w_{c(k_2,v_3)} W_V$，所以 card token 的 embedding $w_{c(k_2,v_3)}$
+和 $W_V$ 也被拉。</p>
+
+<p><b>整条链是端到端一起学的</b>：</p>
+
+$$
+\underbrace{w_{c(k_2,v_3)}}_{\text{embedding}}
+\xrightarrow{W_V}
+\underbrace{V_3}_{0.962 \text{ 主导}}
+\xrightarrow{A_{4,3}}
+\underbrace{C_4}_{\approx 0.962 V_3}
+\xrightarrow{W_O}
+\underbrace{O_4}_{\text{context 投影}}
+\xrightarrow{W_{LM}[v_3]}
+\underbrace{Z_{4,v_3}}_{\text{最高}}
+$$
+
+<h2>3. 为什么"线性映射"够用</h2>
+
+<p>你可能会问：$d$ 维向量经过两个线性层就能"精准"映射到 $V$ 类之一，不会太弱吗？</p>
+
+<div class="key">
+<b>在这个 toy task 里够用，因为结构简单</b>：
+
+<ul>
+<li>所有"答案为 $v_3$"的样本，它们的 context 里 $V_3$ 都主导，方向大致相同
+（都是"card $c(k_2,v_3)$ 的 V 投影"方向，经 $W_O$ 变换）。</li>
+<li>所有"答案不是 $v_3$"的样本，$V_3$ 不主导，方向不同。</li>
+<li>线性分类器 $W_{LM}$ 只要学出"$V_3 W_O$ 方向 → $v_3$ 高 logit"这个超平面，就能区分。</li>
+</ul>
+</div>
+
+<p><b>这是一种"子空间检测"</b>：$W_{LM}[v_3]$ 学成"和 $V_3 W_O$ 对齐的方向"，
+其他 $W_{LM}[v]$ 学成和其他 value 的 $V$ 方向对齐。
+$O_4$ 里 $V_3$ 占 96.2%，所以 $O_4 \cdot W_{LM}[v_3]$ 远大于 $O_4 \cdot W_{LM}[v]$。</p>
+
+<p><b>更一般地</b>，如果 task 更复杂（context 方向不是单一 $V_3$），线性分类器可能不够，
+需要 MLP 或更深层。但你的 <code>SingleHeadLM</code> 没有 MLP，<code>lm_head</code>
+就是一层线性——<b>对当前这个"key-value 查找"任务，线性层足够</b>，
+因为任务本身是线性的（"找到匹配的 card，返回它的 value"）。</p>
+
+<h2>4. 会不会"映射错，前功尽弃"？</h2>
+
+<div class="warn">
+<b>会，而且这是真实的训练失败模式</b>。
+</div>
+
+<h3>情况 A：训练不充分</h3>
+<p>$W_{LM}$ 还没学到"$V_3 W_O$ → $v_3$"的方向，$O_4$ 也没学到对齐。
+这时 <code>argmax</code> 可能错。<b>但 loss 会大</b>，训练会继续调整。</p>
+
+<h3>情况 B：Q/K 学好了但 O/LM 没学好（或反之）</h3>
+<ul>
+<li>如果 $A_{4,3} = 0.962$ 但 $W_{LM}[v_3]$ 没对齐 $V_3 W_O$，
+则 $C_4$ 里信息对，但解码错。</li>
+<li>如果 $W_{LM}$ 学好了但 Q/K 没学好（注意力放错位置），
+则 $C_4$ 里是别的 V，解码到错误 value。</li>
+</ul>
+
+<p><b>端到端训练的好处</b>：梯度会同时调整 Q/K/V/O/LM，让它们互相配合。
+<b>但这不是理论保证</b>——如果模型容量不够、数据不够、学习率不对、初始化不好，
+可能收敛到次优解，预测错。</p>
+
+<h3>情况 C：训练数据没覆盖某些组合</h3>
+<p>如果训练时没见过"query $k_2$ 对应 card $c(k_2,v_3)$"的样本，
+模型可能不知道这个关联。但你的 <code>make_batch</code> 每次随机采样所有
+key/value/顺序组合，所以覆盖应该够。</p>
+
+<h3>情况 D：$V_3$ 和 $W_{LM}[v_3]$ 的"对齐"是脆弱的</h3>
+<p>因为 $W_{LM}$ 和 $W_{\text{embed}}$ 是独立参数，没有强制它们的关系。
+如果训练后 $W_{LM}[v_3]$ 恰好和 $V_3 W_O$ 对齐，那很好；
+但如果训练中途 $O_4$ 方向漂移，$W_{LM}[v_3]$ 可能没跟上。
+<b>这是为什么需要较多 step、较小学习率、稳定训练</b>。</p>
+
+<h2>5. 如果做 weight tying，会怎样</h2>
+
+<p>有些实现会共享：</p>
+
+<pre><code>self.lm_head.weight = self.embed.weight   # 共享 [V, d]</code></pre>
+
+<p>这时：</p>
+
+$$
+Z_{4,v} = O_4 \cdot w_v + b_v
+$$
+
+<p>即"$O_4$ 和每个 token 的 embedding 行做点积"。这时 $v_3$ 的 logit 是
+$O_4 \cdot w_{v_3}$。训练会同时调整 $w_{v_3}$（embedding 行）和 $O_4$
+（经 $W_O$、$V_3$、$w_{c(k_2,v_3)}$ 等），让它们对齐。</p>
+
+<div class="note">
+<b>但注意</b>：即使 weight tying，$w_{v_3}$ 和
+$V_3 = w_{c(k_2,v_3)} W_V$ <b>仍然不是同一个向量</b>——
+$V_3$ 来自 card token 的 embedding 经 $W_V$ 投影，$w_{v_3}$ 是 value token 自己的 embedding。
+训练要让它们"通过 $W_V$ 和 $W_O$ 变换后对齐"。这也是一种共适应。
+<br><br>
+你的代码<b>没有 weight tying</b>，所以 $W_{LM}[v_3]$ 是独立学的向量，不要求等于 $w_{v_3}$。
+这给了模型更多自由，也更依赖训练。
+</div>
+
+<h2>6. 类比：不是"字典反查"，是"投票分类器"</h2>
+
+<table>
+<tr><th></th><th>embedding</th><th>lm_head</th></tr>
+<tr><td>方向</td><td><code>id → 向量</code></td><td><code>向量 → 每个 id 的分数</code></td></tr>
+<tr><td>操作</td><td>查表取行（<b>确定性</b>）</td><td>线性分类（<b>学出来的</b>）</td></tr>
+<tr><td>参数</td><td>$W_{\text{embed}}[v]$ 是 token $v$ 的表示</td><td>$W_{LM}[v]$ 是"判断是否为 $v$"的权重</td></tr>
+<tr><td>关系</td><td>独立</td><td>独立（除非 weight tying）</td></tr>
+<tr><td>出错可能</td><td>不会（越界报错除外）</td><td>会（训练不好就错）</td></tr>
+</table>
+
+<p><b>embedding 是"给每个词一个向量"，lm_head 是"学一个分类器，看到向量模式就给词打分"</b>。
+两者不需要互逆。$W_{LM}[v_3]$ 不是"$v_3$ 的 embedding 的逆"，
+它是"判断 context 是否对应 $v_3$"的权重向量。</p>
+
+<h2>7. 一句话总结</h2>
+
+<div class="key">
+输出端<b>不是"反查 embedding 表"</b>，而是一个<b>独立的线性分类器</b>
+$Z_{4,v} = O_4 \cdot W_{LM}[v] + b_v$。
+训练用交叉熵的梯度，<b>同时</b>推动 $W_{LM}[v_3]$ 朝 $O_4$ 方向、
+$O_4$ 朝 $W_{LM}[v_3]$ 方向、$W_{LM}[v \ne v_3]$ 远离 $O_4$，
+让 $O_4$ 和 $W_{LM}[v_3]$ 在向量空间对齐。
+$O_4 \approx 0.962 V_3 W_O$ 里的 $V_3$ 承载了"value 是 $v_3$"的信息，
+$W_O W_{LM}$ 学出"检测这个信息 → $v_3$ logit 高"。
+<b>如果训练不好，确实会映射错</b>——这是统计学习的本质，不是 bug；
+loss 会大、训练会继续调整。embedding 和 lm_head 是独立参数（除非 weight tying），
+不需要对称，也没有"反查必须准确"的理论保证，只有"训练目标就是让它对"的实践保证。
+</div>
+
+</body>
+</html>
