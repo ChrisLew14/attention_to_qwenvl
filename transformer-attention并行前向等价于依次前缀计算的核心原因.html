@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>B=1, L=4 单头注意力数学推导</title>
+<script>
+MathJax = {
+  tex: {
+    inlineMath: [['$', '$'], ['\\(', '\\)']],
+    displayMath: [['$$', '$$'], ['\\[', '\\]']]
+  },
+  svg: { fontCache: 'global' }
+};
+</script>
+<script id="MathJax-script" async
+  src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<style>
+  body {
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    max-width: 980px;
+    margin: 40px auto;
+    padding: 0 24px 80px;
+    line-height: 1.75;
+    color: #1a1a1a;
+    background: #fafafa;
+  }
+  h1 { border-bottom: 2px solid #333; padding-bottom: 8px; }
+  h2 { margin-top: 40px; border-left: 4px solid #4a90d9; padding-left: 12px; }
+  h3 { margin-top: 28px; color: #2c5aa0; }
+  code {
+    background: #eef1f5; padding: 2px 6px; border-radius: 4px;
+    font-family: "SF Mono", Consolas, monospace; font-size: 0.92em;
+  }
+  pre {
+    background: #1e1e2e; color: #e6e6e6; padding: 14px 18px;
+    border-radius: 8px; overflow-x: auto; font-size: 0.88em;
+    line-height: 1.6;
+  }
+  pre code { background: transparent; color: inherit; }
+  table {
+    border-collapse: collapse; margin: 16px 0; width: 100%;
+    background: #fff;
+  }
+  th, td {
+    border: 1px solid #ccc; padding: 8px 12px; text-align: left;
+  }
+  th { background: #e8eef7; }
+  .note {
+    background: #fff8e1; border-left: 4px solid #f5a623;
+    padding: 12px 16px; margin: 16px 0; border-radius: 4px;
+  }
+  .key {
+    background: #e8f5e9; border-left: 4px solid #4caf50;
+    padding: 12px 16px; margin: 16px 0; border-radius: 4px;
+  }
+  .warn {
+    background: #fdecea; border-left: 4px solid #e74c3c;
+    padding: 12px 16px; margin: 16px 0; border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+
+<h1>单头注意力：$B=1, L=4$ 的完整数学推导</h1>
+
+<div class="note">
+本文用<b>行向量</b>约定：矩阵第 $i$ 行记作下标 $i$，$i$ 从 0 开始。
+PyTorch 的 <code>nn.Linear(d,d).weight</code> 存的是 $W^\top$，因为前向是 $y = x W^\top$。
+下文数学上统一写成 $Q = X W_Q$，其中 $W_Q$ 是"作用矩阵"，与 PyTorch 存的矩阵互为转置。
+这只是记号选择，不影响依赖关系。
+</div>
+
+<h2>0. 符号约定</h2>
+
+$$
+\begin{aligned}
+&\text{input\_ids} = [l_1, l_2, l_3, l_4], \quad \text{位置 } i \in \{0,1,2,3\} \\
+&\text{词表大小 } V, \quad \text{向量维度 } d \\
+&\text{embed.weight 第 } l \text{ 行记作 } w_l \in \mathbb{R}^d \quad (\text{行向量}) \\
+&\text{投影作用矩阵：} W_Q, W_K, W_V, W_O \in \mathbb{R}^{d \times d} \\
+&\text{分类头：} W_{LM} \in \mathbb{R}^{d \times V}, \quad \text{偏置 } b \in \mathbb{R}^V
+\end{aligned}
+$$
+
+<h2>1. Embedding：$X \in \mathbb{R}^{4 \times d}$</h2>
+
+$$
+X =
+\begin{bmatrix}
+x_0 \\ x_1 \\ x_2 \\ x_3
+\end{bmatrix}
+=
+\begin{bmatrix}
+w_{l_1} \\ w_{l_2} \\ w_{l_3} \\ w_{l_4}
+\end{bmatrix}
+$$
+
+- $x_0 = w_{l_1}$：只依赖 $l_1$
+- $x_1 = w_{l_2}$：只依赖 $l_2$
+- $x_2 = w_{l_3}$：只依赖 $l_3$
+- $x_3 = w_{l_4}$：只依赖 $l_4$
+
+<div class="key">
+<b>四个位置完全独立。</b>embedding 是逐行查表，没有跨位置混合。
+</div>
+
+<h2>2. Q、K、V：$Q, K, V \in \mathbb{R}^{4 \times d}$</h2>
+
+$$
+Q = X W_Q =
+\begin{bmatrix} Q_0 \\ Q_1 \\ Q_2 \\ Q_3 \end{bmatrix}
+\qquad
+K = X W_K =
+\begin{bmatrix} K_0 \\ K_1 \\ K_2 \\ K_3 \end{bmatrix}
+\qquad
+V = X W_V =
+\begin{bmatrix} V_0 \\ V_1 \\ V_2 \\ V_3 \end{bmatrix}
+$$
+
+其中每一行是：
+
+$$
+Q_i = x_i W_Q = w_{l_{i+1}} W_Q
+\qquad
+K_i = x_i W_K = w_{l_{i+1}} W_K
+\qquad
+V_i = x_i W_V = w_{l_{i+1}} W_V
+$$
+
+展开成 token：
+
+$$
+\begin{aligned}
+Q_0 &= w_{l_1} W_Q & K_0 &= w_{l_1} W_K & V_0 &= w_{l_1} W_V \\
+Q_1 &= w_{l_2} W_Q & K_1 &= w_{l_2} W_K & V_1 &= w_{l_2} W_V \\
+Q_2 &= w_{l_3} W_Q & K_2 &= w_{l_3} W_K & V_2 &= w_{l_3} W_V \\
+Q_3 &= w_{l_4} W_Q & K_3 &= w_{l_4} W_K & V_3 &= w_{l_4} W_V
+\end{aligned}
+$$
+
+<table>
+<tr><th>行</th><th>$Q_i, K_i, V_i$ 只依赖</th></tr>
+<tr><td>$i=0$</td><td>$l_1$</td></tr>
+<tr><td>$i=1$</td><td>$l_2$</td></tr>
+<tr><td>$i=2$</td><td>$l_3$</td></tr>
+<tr><td>$i=3$</td><td>$l_4$</td></tr>
+</table>
+
+<div class="key">
+矩阵乘 $X W_Q$ 是<b>逐行作用</b>：第 $i$ 行输出只由第 $i$ 行输入决定。
+四个位置仍然独立，没有跨位置混合。
+</div>
+
+<h2>3. scores：$S \in \mathbb{R}^{4 \times 4}$</h2>
+
+$$
+S = \frac{Q K^\top}{\sqrt{d}}
+$$
+
+第 $(i,j)$ 个元素：
+
+$$
+S_{ij} = \frac{Q_i \cdot K_j}{\sqrt{d}}
+       = \frac{\sum_{k=0}^{d-1} Q_{i,k} K_{j,k}}{\sqrt{d}}
+$$
+
+显式 $4 \times 4$ 矩阵：
+
+$$
+S =
+\begin{bmatrix}
+\frac{Q_0 \cdot K_0}{\sqrt{d}} &
+\frac{Q_0 \cdot K_1}{\sqrt{d}} &
+\frac{Q_0 \cdot K_2}{\sqrt{d}} &
+\frac{Q_0 \cdot K_3}{\sqrt{d}} \\[6pt]
+\frac{Q_1 \cdot K_0}{\sqrt{d}} &
+\frac{Q_1 \cdot K_1}{\sqrt{d}} &
+\frac{Q_1 \cdot K_2}{\sqrt{d}} &
+\frac{Q_1 \cdot K_3}{\sqrt{d}} \\[6pt]
+\frac{Q_2 \cdot K_0}{\sqrt{d}} &
+\frac{Q_2 \cdot K_1}{\sqrt{d}} &
+\frac{Q_2 \cdot K_2}{\sqrt{d}} &
+\frac{Q_2 \cdot K_3}{\sqrt{d}} \\[6pt]
+\frac{Q_3 \cdot K_0}{\sqrt{d}} &
+\frac{Q_3 \cdot K_1}{\sqrt{d}} &
+\frac{Q_3 \cdot K_2}{\sqrt{d}} &
+\frac{Q_3 \cdot K_3}{\sqrt{d}}
+\end{bmatrix}
+$$
+
+每个元素 $S_{ij}$ 的依赖：
+
+$$
+S_{ij} \text{ 依赖 } Q_i \text{ 和 } K_j
+\;\Rightarrow\;
+\text{依赖 } l_{i+1} \text{ 和 } l_{j+1}
+$$
+
+举几个：
+
+$$
+\begin{aligned}
+S_{00} &\text{ 依赖 } (l_1, l_1) \\
+S_{01} &\text{ 依赖 } (l_1, l_2) \\
+S_{03} &\text{ 依赖 } (l_1, l_4) \quad \leftarrow \text{位置 0 这一行已经"碰到" } l_4 \\
+S_{30} &\text{ 依赖 } (l_4, l_1) \\
+S_{33} &\text{ 依赖 } (l_4, l_4)
+\end{aligned}
+$$
+
+<div class="note">
+$Q K^\top$ 一次矩阵乘算出全部 16 个元素，但每个元素本来就只涉及两个位置。
+矩阵乘的"并行"是<b>批量</b>，不是"让元素互相混合"。
+</div>
+
+<h2>4. Causal mask：$M \in \{0, -\infty\}^{4 \times 4}$</h2>
+
+$$
+M_{ij} =
+\begin{cases}
+0 & \text{if } j \le i \\
+-\infty & \text{if } j > i
+\end{cases}
+$$
+
+$$
+M =
+\begin{bmatrix}
+0 & -\infty & -\infty & -\infty \\
+0 & 0 & -\infty & -\infty \\
+0 & 0 & 0 & -\infty \\
+0 & 0 & 0 & 0
+\end{bmatrix}
+$$
+
+$$
+\tilde{S} = S + M =
+\begin{bmatrix}
+S_{00} & -\infty & -\infty & -\infty \\
+S_{10} & S_{11} & -\infty & -\infty \\
+S_{20} & S_{21} & S_{22} & -\infty \\
+S_{30} & S_{31} & S_{32} & S_{33}
+\end{bmatrix}
+$$
+
+加法把 $j > i$ 的位置压成 $-\infty$。
+
+<h2>5. weights：$A \in \mathbb{R}^{4 \times 4}$</h2>
+
+逐行 softmax：
+
+$$
+A_{ij} = \frac{\exp(\tilde{S}_{ij})}{\sum_{k=0}^{3} \exp(\tilde{S}_{ik})}
+$$
+
+因为 $j > i$ 时 $\tilde{S}_{ij} = -\infty$，$\exp(-\infty) = 0$，所以：
+
+$$
+A =
+\begin{bmatrix}
+1 & 0 & 0 & 0 \\
+a_{10} & a_{11} & 0 & 0 \\
+a_{20} & a_{21} & a_{22} & 0 \\
+a_{30} & a_{31} & a_{32} & a_{33}
+\end{bmatrix}
+$$
+
+其中：
+
+$$
+a_{ij} = \frac{\exp(S_{ij})}{\sum_{k=0}^{i} \exp(S_{ik})}, \quad j \le i
+$$
+
+每行和为 1：
+
+$$
+\sum_{j=0}^{i} a_{ij} = 1, \quad i = 0,1,2,3
+$$
+
+<div class="key">
+第 $i$ 行的非零支撑集 = $\{0, 1, \dots, i\}$。
+这就是 mask 强制出来的"只看前缀"。
+</div>
+
+<h2>6. context：$C \in \mathbb{R}^{4 \times d}$</h2>
+
+$$
+C = A V
+$$
+
+第 $i$ 行：
+
+$$
+C_i = \sum_{j=0}^{3} A_{ij} V_j = \sum_{j=0}^{i} a_{ij} V_j
+$$
+
+逐行显式展开：
+
+$$
+\begin{aligned}
+C_0 &= 1 \cdot V_0 = V_0 \\
+C_1 &= a_{10} V_0 + a_{11} V_1 \\
+C_2 &= a_{20} V_0 + a_{21} V_1 + a_{22} V_2 \\
+C_3 &= a_{30} V_0 + a_{31} V_1 + a_{32} V_2 + a_{33} V_3
+\end{aligned}
+$$
+
+<table>
+<tr><th>行</th><th>$C_i$ 依赖的 $V_j$</th><th>对应的 token</th></tr>
+<tr><td>$i=0$</td><td>$V_0$</td><td>$l_1$</td></tr>
+<tr><td>$i=1$</td><td>$V_0, V_1$</td><td>$l_1, l_2$</td></tr>
+<tr><td>$i=2$</td><td>$V_0, V_1, V_2$</td><td>$l_1, l_2, l_3$</td></tr>
+<tr><td>$i=3$</td><td>$V_0, V_1, V_2, V_3$</td><td>$l_1, l_2, l_3, l_4$</td></tr>
+</table>
+
+<div class="key">
+这就是"位置 $i$ 的 context 只依赖前缀 $l_1, \dots, l_{i+1}$"的精确数学表达。
+</div>
+
+<h2>7. 输出投影：$O \in \mathbb{R}^{4 \times d}$</h2>
+
+$$
+O = C W_O, \qquad O_i = C_i W_O
+$$
+
+逐位置线性变换，不跨位置混合。依赖集合和 $C_i$ 相同：
+
+<table>
+<tr><th>行</th><th>$O_i$ 依赖</th></tr>
+<tr><td>$O_0$</td><td>$l_1$</td></tr>
+<tr><td>$O_1$</td><td>$l_1, l_2$</td></tr>
+<tr><td>$O_2$</td><td>$l_1, l_2, l_3$</td></tr>
+<tr><td>$O_3$</td><td>$l_1, l_2, l_3, l_4$</td></tr>
+</table>
+
+<h2>8. Logits：$Z \in \mathbb{R}^{4 \times V}$</h2>
+
+$$
+Z = O W_{LM} + \mathbf{1} b^\top
+$$
+
+第 $i$ 行：
+
+$$
+Z_i = O_i W_{LM} + b \in \mathbb{R}^V
+$$
+
+$$
+Z_{i,v} = \sum_{k=0}^{d-1} O_{i,k} (W_{LM})_{k,v} + b_v
+$$
+
+<table>
+<tr><th>行</th><th>$Z_i$ 依赖</th><th>语义</th></tr>
+<tr><td>$i=0$</td><td>$l_1$</td><td>给定 $[l_1]$，预测 $l_2$</td></tr>
+<tr><td>$i=1$</td><td>$l_1, l_2$</td><td>给定 $[l_1, l_2]$，预测 $l_3$</td></tr>
+<tr><td>$i=2$</td><td>$l_1, l_2, l_3$</td><td>给定 $[l_1, l_2, l_3]$，预测 $l_4$</td></tr>
+<tr><td>$i=3$</td><td>$l_1, l_2, l_3, l_4$</td><td>给定全部，预测"下一个"</td></tr>
+</table>
+
+<h2>9. 完整依赖链：从 $l$ 到 $Z_i$</h2>
+
+把上面所有等式串起来：
+
+$$
+Z_i = \left( \sum_{j=0}^{i} a_{ij} V_j \right) W_O W_{LM} + b
+$$
+
+其中：
+
+$$
+\begin{aligned}
+a_{ij} &= \frac{\exp(S_{ij})}{\sum_{k=0}^{i} \exp(S_{ik})}, \quad j \le i \\[4pt]
+S_{ij} &= \frac{Q_i \cdot K_j}{\sqrt{d}} \\[4pt]
+Q_i &= w_{l_{i+1}} W_Q \\
+K_j &= w_{l_{j+1}} W_K \\
+V_j &= w_{l_{j+1}} W_V
+\end{aligned}
+$$
+
+合并写：
+
+$$
+Z_i = \left( \sum_{j=0}^{i} a_{ij} \, w_{l_{j+1}} W_V \right) W_O W_{LM} + b
+$$
+
+其中 $a_{ij}$ 由 $w_{l_{i+1}} W_Q$ 与 $w_{l_{j+1}} W_K$ 的点积经 softmax（只对 $j \le i$）得到。
+
+<div class="key">
+这就是位置 $i$ 的 logits 的完整数学表达式。
+</div>
+
+<h2>10. 位置 0 的完整推导（$Z_0$，只看 $l_1$）</h2>
+
+$$
+\begin{aligned}
+x_0 &= w_{l_1} \\
+Q_0 &= x_0 W_Q, \quad K_0 = x_0 W_K, \quad V_0 = x_0 W_V \\
+S_{00} &= \frac{Q_0 \cdot K_0}{\sqrt{d}} \\
+\tilde{S}_0 &= [S_{00}, -\infty, -\infty, -\infty] \\
+A_0 &= \mathrm{softmax}(\tilde{S}_0) = [1, 0, 0, 0] \\
+C_0 &= 1 \cdot V_0 + 0 \cdot V_1 + 0 \cdot V_2 + 0 \cdot V_3 = V_0 \\
+O_0 &= V_0 W_O \\
+Z_0 &= V_0 W_O W_{LM} + b
+\end{aligned}
+$$
+
+代入 $V_0$：
+
+$$
+\boxed{\, Z_0 = w_{l_1} W_V W_O W_{LM} + b \,}
+$$
+
+只依赖 $l_1$。对照"依次前缀"：
+
+$$
+Z_0 \;\equiv\; \text{model}([l_1])[-1]
+$$
+
+<h2>11. 位置 3 的完整推导（$Z_3$，看 $l_1..l_4$）</h2>
+
+$$
+\begin{aligned}
+x_3 &= w_{l_4} \\
+Q_3 &= x_3 W_Q, \quad K_3 = x_3 W_K, \quad V_3 = x_3 W_V \\
+&\text{但需要 } K_0, K_1, K_2, K_3 \text{（全部）和 } V_0..V_3 \text{（全部）} \\
+K_j &= w_{l_{j+1}} W_K, \quad V_j = w_{l_{j+1}} W_V, \quad j = 0,1,2,3 \\
+S_3 &= [S_{30}, S_{31}, S_{32}, S_{33}] \quad (\text{行 3 无 } -\infty) \\
+A_3 &= [a_{30}, a_{31}, a_{32}, a_{33}], \quad \sum = 1 \\
+C_3 &= a_{30} V_0 + a_{31} V_1 + a_{32} V_2 + a_{33} V_3 \\
+O_3 &= C_3 W_O \\
+Z_3 &= O_3 W_{LM} + b
+\end{aligned}
+$$
+
+展开：
+
+$$
+Z_3 = \left( \sum_{j=0}^{3} a_{3j} \, w_{l_{j+1}} W_V \right) W_O W_{LM} + b
+$$
+
+其中：
+
+$$
+a_{3j} = \frac{\exp\!\left( \frac{(w_{l_4} W_Q) \cdot (w_{l_{j+1}} W_K)}{\sqrt{d}} \right)}
+{\sum_{k=0}^{3} \exp\!\left( \frac{(w_{l_4} W_Q) \cdot (w_{l_{k+1}} W_K)}{\sqrt{d}} \right)}
+$$
+
+<div class="key">
+$Z_3$ 依赖 $l_1, l_2, l_3, l_4$ 全部。对照"依次前缀"：
+
+$$Z_3 \;\equiv\; \text{model}([l_1, l_2, l_3, l_4])[-1]$$
+</div>
+
+<h2>12. 中间位置 1、2</h2>
+
+<h3>位置 1</h3>
+
+$$
+\begin{aligned}
+Z_1 &= \left( a_{10} V_0 + a_{11} V_1 \right) W_O W_{LM} + b \\
+a_{1j} &= \frac{\exp(S_{1j})}{\sum_{k=0}^{1} \exp(S_{1k})}, \quad j = 0, 1
+\end{aligned}
+$$
+
+$$
+Z_1 \text{ 依赖 } l_1, l_2 \;\equiv\; \text{model}([l_1, l_2])[-1]
+$$
+
+<h3>位置 2</h3>
+
+$$
+\begin{aligned}
+Z_2 &= \left( a_{20} V_0 + a_{21} V_1 + a_{22} V_2 \right) W_O W_{LM} + b \\
+a_{2j} &= \frac{\exp(S_{2j})}{\sum_{k=0}^{2} \exp(S_{2k})}, \quad j = 0, 1, 2
+\end{aligned}
+$$
+
+$$
+Z_2 \text{ 依赖 } l_1, l_2, l_3 \;\equiv\; \text{model}([l_1, l_2, l_3])[-1]
+$$
+
+<h2>13. 对照：没有 mask 时会怎样</h2>
+
+如果 $M = 0$（无 mask），$\tilde{S} = S$，逐行 softmax 每行四项都非零：
+
+$$
+A^{\text{no-mask}}_{ij} = \frac{\exp(S_{ij})}{\sum_{k=0}^{3} \exp(S_{ik})}, \quad \text{对每行 } i, \text{ 4 项都非零}
+$$
+
+于是：
+
+$$
+C_0^{\text{no-mask}} = a'_{00} V_0 + a'_{01} V_1 + a'_{02} V_2 + a'_{03} V_3
+$$
+
+$$
+Z_0^{\text{no-mask}} \text{ 依赖 } l_1, l_2, l_3, l_4 \;\neq\; \text{model}([l_1])[-1]
+$$
+
+<div class="warn">
+<b>位置 0 偷看了 $l_2, l_3, l_4$。</b>
+并行版和"依次前缀"不再等价。
+</div>
+
+但位置 3 不受影响：
+
+$$
+C_3^{\text{no-mask}} = a'_{30} V_0 + a'_{31} V_1 + a'_{32} V_2 + a'_{33} V_3
+$$
+
+行 3 本来四项都合法，mask 前后一样：
+
+$$
+Z_3^{\text{no-mask}} \;\equiv\; Z_3^{\text{mask}} \;\equiv\; \text{model}([l_1..l_4])[-1]
+$$
+
+<div class="key">
+<b>最后一个位置永远等价。</b>
+这就是你的 <code>[:, -1, :]</code> 任务即使没 mask 也能正确的原因。
+</div>
+
+<h2>14. 依赖关系图</h2>
+
+<pre><code>              l_1         l_2         l_3         l_4
+               │           │           │           │
+               ▼           ▼           ▼           ▼
+              x_0         x_1         x_2         x_3
+               │           │           │           │
+            Q0,K0,V0    Q1,K1,V1    Q2,K2,V2    Q3,K3,V3
+               │           │           │           │
+               └─────┬─────┴─────┬─────┴─────┬─────┘
+                     │           │           │
+                     ▼           ▼           ▼
+                  S_00..03    S_10..13    S_20..23    S_30..33
+                     │
+                     │ mask: j &gt; i 的项设 -∞
+                     ▼
+             A_0 = [1,    0,    0,    0  ]
+             A_1 = [a10,  a11,  0,    0  ]
+             A_2 = [a20,  a21,  a22,  0  ]
+             A_3 = [a30,  a31,  a32,  a33]
+                     │
+                     │ C = A @ V
+                     ▼
+             C_0 = V_0
+             C_1 = a10 V_0 + a11 V_1
+             C_2 = a20 V_0 + a21 V_1 + a22 V_2
+             C_3 = a30 V_0 + a31 V_1 + a32 V_2 + a33 V_3
+                     │
+                     │ @ W_O （逐位置）
+                     ▼
+             O_0, O_1, O_2, O_3
+                     │
+                     │ @ W_LM + b （逐位置）
+                     ▼
+             Z_0          Z_1          Z_2          Z_3
+          依赖 l1      依赖 l1,l2   依赖 l1..l3  依赖 l1..l4
+          预测 l2      预测 l3      预测 l4      预测下一个</code></pre>
+
+<h2>15. 数值小例子（$d=2, L=4$，有 mask）</h2>
+
+设（演示结构，非真实训练值）：
+
+$$
+V_0 = \begin{bmatrix}1\\0\end{bmatrix}, \quad
+V_1 = \begin{bmatrix}0\\1\end{bmatrix}, \quad
+V_2 = \begin{bmatrix}1\\1\end{bmatrix}, \quad
+V_3 = \begin{bmatrix}2\\0\end{bmatrix}
+$$
+
+权重矩阵 $A$（有 mask，每行和 = 1）：
+
+$$
+A = \begin{bmatrix}
+1.0 & 0.0 & 0.0 & 0.0 \\
+0.6 & 0.4 & 0.0 & 0.0 \\
+0.2 & 0.3 & 0.5 & 0.0 \\
+0.1 & 0.2 & 0.3 & 0.4
+\end{bmatrix}
+$$
+
+逐行算 context：
+
+$$
+\begin{aligned}
+C_0 &= 1.0 \cdot \begin{bmatrix}1\\0\end{bmatrix}
+     = \begin{bmatrix}1.0\\0.0\end{bmatrix} \\[4pt]
+C_1 &= 0.6 \cdot \begin{bmatrix}1\\0\end{bmatrix}
+     + 0.4 \cdot \begin{bmatrix}0\\1\end{bmatrix}
+     = \begin{bmatrix}0.6\\0.4\end{bmatrix} \\[4pt]
+C_2 &= 0.2 \cdot \begin{bmatrix}1\\0\end{bmatrix}
+     + 0.3 \cdot \begin{bmatrix}0\\1\end{bmatrix}
+     + 0.5 \cdot \begin{bmatrix}1\\1\end{bmatrix}
+     = \begin{bmatrix}0.7\\0.8\end{bmatrix} \\[4pt]
+C_3 &= 0.1 \cdot \begin{bmatrix}1\\0\end{bmatrix}
+     + 0.2 \cdot \begin{bmatrix}0\\1\end{bmatrix}
+     + 0.3 \cdot \begin{bmatrix}1\\1\end{bmatrix}
+     + 0.4 \cdot \begin{bmatrix}2\\0\end{bmatrix}
+     = \begin{bmatrix}1.2\\0.5\end{bmatrix}
+\end{aligned}
+$$
+
+看依赖：
+
+<table>
+<tr><th>行</th><th>$C_i$ 含哪些 $V_j$</th><th>用 token 表示</th></tr>
+<tr><td>$C_0$</td><td>$V_0$</td><td>$l_1$</td></tr>
+<tr><td>$C_1$</td><td>$V_0, V_1$</td><td>$l_1, l_2$</td></tr>
+<tr><td>$C_2$</td><td>$V_0, V_1, V_2$</td><td>$l_1, l_2, l_3$</td></tr>
+<tr><td>$C_3$</td><td>$V_0, V_1, V_2, V_3$</td><td>$l_1, l_2, l_3, l_4$</td></tr>
+</table>
+
+$Z_i = \text{lm\_head}(\text{o\_proj}(C_i))$ 是逐位置线性变换，不引入跨位置依赖，
+所以每个 $Z_i$ 的依赖集合就是对应 $C_i$ 的依赖集合。
+
+<h2>16. 一句话总结</h2>
+
+<div class="key">
+用行向量写：
+
+$$
+\begin{aligned}
+Q_i &= w_{l_{i+1}} W_Q, \quad
+K_i = w_{l_{i+1}} W_K, \quad
+V_i = w_{l_{i+1}} W_V \\
+S_{ij} &= \frac{Q_i \cdot K_j}{\sqrt{d}} \\
+&\text{mask 把 } j > i \text{ 的 } S_{ij} \text{ 压成 } -\infty \\
+&\text{softmax 后 } A_{ij} = 0 \; (j > i) \\
+C_i &= \sum_{j=0}^{i} A_{ij} V_j \\
+Z_i &= C_i W_O W_{LM} + b
+\end{aligned}
+$$
+
+<b>位置 0 的 $Z_0$ 只含 $V_0$（$l_1$），位置 3 的 $Z_3$ 含 $V_0..V_3$（$l_1..l_4$）。</b>
+<br><br>
+这个"位置 $i$ 只看前缀"的性质<b>不是矩阵乘自动给的，是 causal mask
+通过把 $A_{ij}$ 的 $j>i$ 项清零强制的</b>。
+矩阵乘只负责"批量算出所有 $(i,j)$ 的 $S_{ij}$ 和所有 $C_i$"，
+每个 $C_i$ 最终覆盖哪些 $V_j$，由 mask 决定。
+<br><br>
+所以：<b>并行前向 ≡ 依次前缀前向</b>（有 mask 时），
+逐位置对应 $Z_i \equiv \text{model}([l_1..l_{i+1}])[-1]$；
+<b>无 mask 时只有最后一个位置等价</b>，中间位置会偷看未来。
+</div>
+
+</body>
+</html>
